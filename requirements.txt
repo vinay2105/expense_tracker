@@ -1,8 +1,9 @@
+
 fastapi
-uvicorn
+uvicorn[standard]
 
 sqlalchemy
-psycopg2-binary
+psycopg[binary]
 alembic
 
 jinja2
@@ -15,11 +16,12 @@ python-multipart
 pydantic
 pydantic-settings
 
-fastmcp
+fastmcp>=2.14,<3
+mcp==1.30.0
 
 langchain
 langgraph
 langchain-groq
-langchain-mcp-adapters
+langchain-mcp-adapters==0.3.1
 
 python-dotenv

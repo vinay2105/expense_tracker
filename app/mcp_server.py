@@ -1,10 +1,9 @@
-from datetime import date
-from decimal import Decimal
 
+from datetime import date
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import JWTVerifier
-from fastmcp.server.dependencies import TokenClaim
+from fastmcp.server.dependencies import get_access_token
 from pydantic import Field
 from typing_extensions import Annotated
 
@@ -27,18 +26,28 @@ from app.security import ALGORITHM, SECRET_KEY
 mcp = FastMCP(
     name="Spendly Expense MCP",
     instructions=(
-        "Tools for the authenticated user's expenses. The user identity comes "
-        "from the verified bearer token and must never be requested from the user."
+        "Tools for the authenticated user's expenses. User identity must "
+        "always come from the verified bearer token."
     ),
-    auth=JWTVerifier(public_key=SECRET_KEY, algorithm=ALGORITHM),
+    auth=JWTVerifier(
+        public_key=SECRET_KEY,
+        algorithm=ALGORITHM,
+    ),
 )
 
 
-def trusted_user_id(subject: str) -> int:
+def authenticated_user_id() -> int:
+    token = get_access_token()
+
+    if token is None:
+        raise ToolError("Authentication required.")
+
+    subject = token.claims.get("sub")
+
     try:
         return int(subject)
-    except (TypeError, ValueError) as exc:
-        raise ToolError("The authenticated token has an invalid subject.") from exc
+    except (TypeError, ValueError):
+        raise ToolError("Invalid authenticated user identity.")
 
 
 def expense_data(expense) -> dict:
@@ -47,15 +56,11 @@ def expense_data(expense) -> dict:
 
 @mcp.tool(
     name="get_my_expense_summary",
-    description=(
-        "Get the authenticated user's spending totals, daily average, top "
-        "category, and category breakdown for the current month."
-    ),
+    description="Get the authenticated user's current month spending summary.",
 )
-def get_my_expense_summary(
-    subject: str = TokenClaim("sub"),
-) -> dict:
-    user_id = trusted_user_id(subject)
+def get_my_expense_summary() -> dict:
+    user_id = authenticated_user_id()
+
     with SessionLocal() as db:
         summary = get_dashboard_statistics(db, user_id)
         return ExpenseSummaryResponse.model_validate(summary).model_dump(mode="json")
@@ -67,22 +72,17 @@ def get_my_expense_summary(
 )
 def list_my_recent_expenses(
     limit: Annotated[int, Field(ge=1, le=100)] = 10,
-    subject: str = TokenClaim("sub"),
 ) -> list[dict]:
-    user_id = trusted_user_id(subject)
+    user_id = authenticated_user_id()
+
     with SessionLocal() as db:
-        return [
-            expense_data(expense)
-            for expense in get_recent_expenses(db, user_id, limit)
-        ]
+        expenses = get_recent_expenses(db, user_id, limit)
+        return [expense_data(expense) for expense in expenses]
 
 
 @mcp.tool(
     name="search_my_expenses",
-    description=(
-        "Search the authenticated user's expenses by category, date range, or "
-        "description text. All filters are optional."
-    ),
+    description="Search the authenticated user's expenses using optional filters.",
 )
 def search_my_expenses(
     category: Annotated[str | None, Field(max_length=50)] = None,
@@ -90,12 +90,12 @@ def search_my_expenses(
     end_date: date | None = None,
     description: Annotated[str | None, Field(max_length=255)] = None,
     limit: Annotated[int, Field(ge=1, le=100)] = 20,
-    subject: str = TokenClaim("sub"),
 ) -> list[dict]:
     if start_date and end_date and start_date > end_date:
-        raise ToolError("start_date must be on or before end_date")
+        raise ToolError("start_date must be on or before end_date.")
 
-    user_id = trusted_user_id(subject)
+    user_id = authenticated_user_id()
+
     with SessionLocal() as db:
         expenses = search_expenses(
             db,
@@ -106,22 +106,20 @@ def search_my_expenses(
             description=description,
             limit=limit,
         )
+
         return [expense_data(expense) for expense in expenses]
 
 
 @mcp.tool(
     name="get_my_category_breakdown",
-    description=(
-        "Get the authenticated user's category totals and percentages for the "
-        "current month."
-    ),
+    description="Get the authenticated user's current month category breakdown.",
 )
-def get_my_category_breakdown(
-    subject: str = TokenClaim("sub"),
-) -> list[dict]:
-    user_id = trusted_user_id(subject)
+def get_my_category_breakdown() -> list[dict]:
+    user_id = authenticated_user_id()
+
     with SessionLocal() as db:
         summary = get_dashboard_statistics(db, user_id)
+
         return [
             {
                 **category,
@@ -133,10 +131,7 @@ def get_my_category_breakdown(
 
 @mcp.tool(
     name="add_my_expense",
-    description=(
-        "Add an expense for the authenticated user. Use only when the user "
-        "clearly asks to record an expense."
-    ),
+    description="Add an expense for the authenticated user.",
 )
 def add_my_expense(
     amount: Annotated[float, Field(gt=0)],
@@ -144,13 +139,11 @@ def add_my_expense(
     description: Annotated[str, Field(min_length=1, max_length=255)],
     payment_method: Annotated[str, Field(min_length=1, max_length=50)] = "Other",
     expense_date: date | None = None,
-    subject: str = TokenClaim("sub"),
 ) -> dict:
+    user_id = authenticated_user_id()
 
     if expense_date is None:
         expense_date = date.today()
-
-    user_id = trusted_user_id(subject)
 
     expense = ExpenseCreate(
         amount=amount,
@@ -161,31 +154,35 @@ def add_my_expense(
     )
 
     with SessionLocal() as db:
-        return expense_data(
-            create_expense(
-                db,
-                user_id,
-                expense
-            )
-        )
+        created_expense = create_expense(db, user_id, expense)
+        return expense_data(created_expense)
 
 
 @mcp.tool(
     name="delete_my_expense",
     description=(
-        "Delete one expense owned by the authenticated user. The agent must "
-        "obtain explicit user confirmation before calling this destructive tool."
+        "Delete an expense owned by the authenticated user. "
+        "Require explicit user confirmation before calling."
     ),
 )
 def delete_my_expense(
     expense_id: Annotated[int, Field(gt=0)],
-    subject: str = TokenClaim("sub"),
 ) -> dict:
-    user_id = trusted_user_id(subject)
+    user_id = authenticated_user_id()
+
     with SessionLocal() as db:
-        if not delete_expense(db, user_id, expense_id):
+        deleted = delete_expense(db, user_id, expense_id)
+
+        if not deleted:
             raise ToolError("Expense not found.")
-    return {"deleted": True, "expense_id": expense_id}
+
+    return {
+        "deleted": True,
+        "expense_id": expense_id,
+    }
 
 
-mcp_http_app = mcp.http_app(path="/", stateless_http=True)
+mcp_http_app = mcp.http_app(
+    path="/",
+    stateless_http=True,
+)
